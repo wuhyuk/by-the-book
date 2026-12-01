@@ -17,6 +17,8 @@
   모든 시도가 일시 오류로 끝나면 502 문구를 BUSY_MESSAGE로 바꾼다 (code는 그대로). 꺼져 있으면 지금과 같다.
 - 기능 플래그 date_year_infer(2026-11-16, 헬스장만): 근거 확인 뒤 연도 없는 종료일·도달일을 코드 규칙으로 보완하고
   extraction.year_inferred에 연도를 적는다 (llm/date_infer.py). 꺼져 있으면 응답이 지금과 같다.
+- 기능 플래그 extract_fill(2026-12-01, 세탁만): 근거 확인 뒤 비어 있는 구입일·맡긴 날·구입가를 코드 규칙으로 채우고
+  진단 로그 한 줄(필드 이름·role만)을 남긴다 (llm/laundry_extraction.py, llm/laundry_fill.py). 꺼져 있으면 지금과 같다.
 """
 
 import logging
@@ -81,6 +83,7 @@ class AnalyzeRequest(BaseModel):
 RAG_FEATURE = "rag"
 RESILIENCE_FEATURE = "llm_resilience"
 YEAR_INFER_FEATURE = "date_year_infer"
+EXTRACT_FILL_FEATURE = "extract_fill"
 RAG_K = 5
 
 
@@ -230,7 +233,8 @@ def analyze(
     candidates = search(masked, item, RAG_K) if rag else []
     try:
         if item == "laundry":
-            result = analyze_laundry_text(masked, client, candidates or None)
+            fill = EXTRACT_FILL_FEATURE in settings.enabled_features
+            result = analyze_laundry_text(masked, client, candidates or None, fill=fill)
         else:
             infer = YEAR_INFER_FEATURE in settings.enabled_features
             result = analyze_text(masked, client, candidates or None, infer_year=infer)

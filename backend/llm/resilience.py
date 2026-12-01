@@ -23,10 +23,14 @@ counter(llm/usage.py)가 있으면 실제로 보내는 호출마다(재시도·�
 
 로그 (플래그와 무관): 시도마다 종류(kind)·HTTP 상태·시도 번호·모델 역할(primary/fallback)·소요 시간(초)만 남긴다.
 입력 문장·응답 본문·키·모델 이름은 남기지 않는다.
+
+last_role (2026-12-01, extract_fill 진단 로그용): 이 스레드에서 마지막으로 성공한 시도의 역할(primary/fallback).
+요청 하나는 한 스레드에서 처리되므로 스레드별로 둔다. 호출 동작은 바꾸지 않는다.
 """
 
 import logging
 import random
+import threading
 import time
 from collections.abc import Callable
 from typing import Any, Literal
@@ -89,6 +93,7 @@ class RetryingClient:
         self._total_budget = total_budget
         self._clock = clock
         self._backoff = backoff
+        self._local = threading.local()
 
     def __repr__(self) -> str:
         return f"RetryingClient(primary={self._primary!r}, fallback={self._fallback!r})"
@@ -97,10 +102,17 @@ class RetryingClient:
     def model(self) -> str:
         return self._primary.model
 
+    @property
+    def last_role(self) -> Role | None:
+        """이 스레드에서 마지막 generate_json이 성공한 시도의 역할. 실패했거나 부르지 않았으면 None."""
+        role: Role | None = getattr(self._local, "role", None)
+        return role
+
     def generate_json(
         self, *, system: str, turns: list[Turn], response_schema: dict[str, Any]
     ) -> str:
         attempt = 0
+        self._local.role = None
 
         def call(client: LLMClient, role: Role) -> str:
             nonlocal attempt
@@ -128,6 +140,7 @@ class RetryingClient:
                 role,
                 self._clock() - started,
             )
+            self._local.role = role
             return out
 
         begin = self._clock()

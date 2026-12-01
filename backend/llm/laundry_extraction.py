@@ -6,11 +6,16 @@
 - 품목 행(item_key·variant_key·item_unlisted)은 LLM의 표 행 선택이다. 근거 구절이 문장에 있으면 채택하되
   항상 confirm에 넣어 폼에서 확인받는다 (코드가 구절과 표 행의 대응을 확인할 수 없으므로).
 - 사용일수·배상비율·금액은 추출하지 않는다 (엔진만 계산, CLAUDE.md 절대 규칙 1).
+- 기능 플래그 extract_fill(2026-12-01): 근거 확인 뒤 비어 있는 구입일·맡긴 날·구입가만 코드 규칙으로 채운다
+  (llm/laundry_fill.py). 모델이 값을 냈는데 근거 확인에 실패했고 규칙 값과 다르면 채우지 않고 unverified로 둔다
+  (그 필드는 missing에서 빼 화면이 "확인하지 못해 비워 두었습니다"로 안내한다). 분석 한 번에 진단 로그 한 줄을 남긴다
+  (필드 이름과 role만, 값·문장·모델 이름 없음). 꺼져 있으면 응답과 로그가 변경 전과 같다.
 - 결과는 화면 폼을 미리 채우는 데만 쓴다. 엔진에는 /api/calculate?item=laundry의 LaundryInput 검증을
   통과한 값만 전달된다 (rules/는 llm/을 import하지 않는다). 입력 문장과 LLM 응답은 저장·로그하지 않는다.
 """
 
 import json
+import logging
 from collections.abc import Sequence
 from datetime import date
 from functools import cache
@@ -28,8 +33,11 @@ from llm.grounding import (
     evidence_in_text,
     judgment_grounded,
 )
+from llm.laundry_fill import find_fill_candidates
 from llm.validation_log import log_validation_failure
 from rag.search import Candidate
+
+logger = logging.getLogger("by_the_book.llm")
 
 SYSTEM_PROMPT_FILE = PROMPT_DIR / "laundry_extract_system.md"
 EXAMPLES_FILE = PROMPT_DIR / "laundry_extract_examples.json"
@@ -284,12 +292,98 @@ def check_extraction(raw: RawLaundryExtraction, text: str) -> AnalyzeResult:
     )
 
 
+# extract_fill 진단 로그에서 "모델이 null로 답한 필드"로 적는 핵심 필드 (되묻기 대상과 소재·용도).
+# 다른 예/아니오 필드는 문장에 없으면 null이 정상이라 적지 않는다.
+DIAG_NULL_FIELDS: tuple[str, ...] = (
+    "service_type",
+    "damage_type",
+    "proof_available",
+    "item_key",
+    "variant_key",
+    "purchase_price",
+    "purchase_date",
+    "request_date",
+)
+
+
+def apply_rule_fill(
+    raw: RawLaundryExtraction, result: AnalyzeResult, text: str
+) -> tuple[AnalyzeResult, list[str]]:
+    """비어 있는 구입일·맡긴 날·구입가를 규칙 값으로 채운다 (extract_fill). → (결과, 규칙으로 채운 필드).
+
+    - 근거 확인을 통과한 모델 값이 있으면 건드리지 않는다.
+    - 모델이 null이면 채운다. 모델 값이 있었는데 근거 확인에 실패했으면 규칙 값과 같을 때만 채운다.
+      다르면 채우지 않고 unverified에 두며 missing에서 뺀다 (화면은 "확인하지 못해 비워 두었습니다"로 묻는다).
+    - 채우는 값도 기존 근거 확인(_grounded)을 다시 통과해야 한다. 근거는 문장 원문 구절이다.
+    """
+    values = raw.fields.model_dump()
+    fields = dict(result.fields)
+    evidence = dict(result.evidence)
+    unverified = list(result.unverified)
+    filled: list[str] = []
+    conflicts: list[str] = []
+    for c in find_fill_candidates(text):
+        name = c.field
+        if name in fields:
+            continue
+        model_value = values[name]
+        if model_value is not None and model_value != c.value:
+            conflicts.append(name)
+            continue
+        if not _grounded(name, c.value, c.evidence, text):
+            continue
+        fields[name] = c.value.isoformat() if isinstance(c.value, date) else c.value
+        evidence[name] = c.evidence
+        if name in unverified:
+            unverified.remove(name)
+        filled.append(name)
+    if not filled and not conflicts:
+        return result, []
+    missing = [n for n in questions(fields) if n not in conflicts]
+    updated = result.model_copy(
+        update={
+            "fields": fields,
+            "evidence": evidence,
+            "unverified": unverified,
+            "missing": missing,
+        }
+    )
+    return updated, filled
+
+
+def _names(names: Sequence[str]) -> str:
+    return ",".join(names) if names else "-"
+
+
+def log_diagnostics(
+    raw: RawLaundryExtraction,
+    checked: AnalyzeResult,
+    filled: list[str],
+    role: str | None,
+) -> None:
+    """분석 한 번에 한 줄 (extract_fill). 필드 이름과 role만 남긴다 (값·문장·모델 이름 없음, MVP_SPEC 16.2)."""
+    values = raw.fields.model_dump()
+    logger.info(
+        "세탁 추출 진단: role=%s model_null_fields=%s grounding_failed_fields=%s filled_by_rule=%s",
+        role or "-",
+        _names([n for n in DIAG_NULL_FIELDS if values[n] is None]),
+        _names(checked.unverified),
+        _names(filled),
+    )
+
+
 def analyze_laundry_text(
-    masked_text: str, client: LLMClient, candidates: Sequence[Candidate] | None = None
+    masked_text: str,
+    client: LLMClient,
+    candidates: Sequence[Candidate] | None = None,
+    *,
+    fill: bool = False,
 ) -> AnalyzeResult:
     """마스킹된 문장을 LLM으로 추출하고 확인한다. 마스킹은 호출하는 쪽(api)이 먼저 한다.
 
     candidates(기능 플래그 rag)가 있으면 같은 호출 한 번에 조항 후보를 넣고 고른 ID를 받는다 (MVP_SPEC 15.2).
+    fill(기능 플래그 extract_fill)이 켜져 있으면 근거 확인 뒤 비어 있는 날짜·구입가를 규칙으로 채우고
+    진단 로그 한 줄을 남긴다. 꺼져 있으면 변경 전과 같다.
     """
     turns = [*few_shot_turns(), Turn(role="user", text=masked_text)]
     out, selected = generate_with_clauses(
@@ -305,6 +399,10 @@ def analyze_laundry_text(
         log_validation_failure(exc, (*RawLaundryExtraction.model_fields, *FIELD_NAMES))
         raise LLMError(LLMErrorKind.BAD_RESPONSE) from None
     result = check_extraction(raw, masked_text)
+    if fill:
+        checked = result
+        result, filled = apply_rule_fill(raw, checked, masked_text)
+        log_diagnostics(raw, checked, filled, getattr(client, "last_role", None))
     if selected is None:
         return result
     return result.model_copy(update={"selected_clause_ids": selected})

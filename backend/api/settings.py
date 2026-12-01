@@ -40,6 +40,7 @@ KNOWN_FEATURES = (
     "date_year_infer",
     "local_history",
     "result_cards",
+    "extract_fill",
 )
 DEFAULT_DAILY_ANALYZE_LIMIT = 450
 _TRUE = frozenset({"true", "1", "yes", "on"})
